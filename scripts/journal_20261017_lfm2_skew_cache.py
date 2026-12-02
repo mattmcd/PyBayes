@@ -1,12 +1,27 @@
 #!/usr/bin/env python3
 """
-Fixed & MPS-Safe Benchmark for Okasaki Skew-Binary Tree KV Cache on LiquidAI/LFM2.5-1.2B-Instruct.
+Okasaki Skew-Binary Tree KV Cache on LiquidAI/LFM2.5-1.2B-Instruct (v2).
 
-Fixes:
-  1. Per-KV-Head Independent Tree Unpacking ([B, H_kv, S]) so different heads unpack their own branches.
-  2. Attention-Sink Pinning (first 4 tokens) + RMSNorm-calibrated subtree summary logits (fixes PPL 29 -> ~Baseline).
-  3. Single-pass Prefill + Stateful 1-Token Decode with MPS command-buffer synchronization (fixes `zsh: abort`).
-  4. Non-repetitive evaluation text alongside an Induction-specific PPL test.
+Changes vs. the previous version:
+  1. NIAH decode passes explicit `cache_position` / `position_ids`. The patched attention never writes to
+     `past_key_values`, so `get_seq_length()` stayed 0: every decode token got RoPE position 0 and the
+     ShortConv layers took their *prefill* branch, wiping their conv state. The prompt now uses the chat template.
+  2. Attended-slot count is a real count (it used to be a [0, 1] fraction truncated to 0).
+  3. Diagnostic modes on the same budget:
+       baseline        exact causal attention (flat cache)
+       local           sink + local window only (lower bound: what the tree must beat)
+       oracle          sink + local + exact top-k middle tokens by true logits (upper bound for routing)
+       oracle_summary  oracle + the remaining middle tokens collapsed into one summary slot
+       skew            sink + local + skew-binary forest with bound-based best-first expansion
+  4. Skew tree routing uses Quest-style per-dimension [k_min, k_max] boxes: sum_d max(q_d k_min_d, q_d k_max_d)
+     is an upper bound on q.k for every key in a subtree, so best-first expansion converges to the exact top-k.
+     The random-feature sketch is gone.
+  5. Unexpanded subtrees are summarised with a second-order (Gaussian / log-normal) estimate built from monoid
+     statistics (w, sum k, sum v, sum k k^T, sum v k^T) that merge by addition:
+        log Z ~= log w + s q.mu_k + 1/2 s^2 q^T Sigma_k q,     v_hat ~= mu_v + s C_vk q
+     No hand-tuned `alpha_mass`.
+  6. Routing is per *query* head (each of the G query heads in a GQA group gets its own frontier).
+  7. Non-tree modes are vectorised over the sequence (chunked), so baseline/local/oracle prefill is fast.
 """
 
 from __future__ import annotations
@@ -20,6 +35,16 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from transformers.models.lfm2.modeling_lfm2 import apply_rotary_pos_emb
 
+MODES = ("baseline", "local", "oracle", "oracle_summary", "skew")
+MODE_LABELS = {
+    "baseline": "Baseline Flat KV O(M)",
+    "local": "Sink + Local only",
+    "oracle": "Oracle top-k",
+    "oracle_summary": "Oracle top-k + rest summary",
+    "skew": "Okasaki Skew-Binary O(log M)",
+}
+NEG_INF = float("-inf")
+
 
 def sync_device(device: str):
     if device == "cuda":
@@ -28,202 +53,214 @@ def sync_device(device: str):
         torch.mps.synchronize()
 
 
+def summary_slot(
+    n: torch.Tensor,
+    sum_a: torch.Tensor,
+    sum_v: torch.Tensor,
+    sum_a2: Optional[torch.Tensor] = None,
+    sum_va: Optional[torch.Tensor] = None,
+    var_clip: Optional[float] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Collapse `n` unattended tokens into one pseudo-token, given sums over those tokens of
+    a = s * q.k (the logit), v, a^2 and v * a. With `sum_a2`/`sum_va` it is the second-order (Gaussian) estimate:
+        logit = log n + E[a] + 1/2 Var[a]          (= log sum exp(a) for Gaussian a)
+        value = E[v] + Cov(v, a)                   (= softmax-weighted mean of v for jointly Gaussian (a, v))
+    Without them it is the first-order (mean) estimate. Returns logit [...] (-inf where n == 0) and value [..., D].
+    """
+    n_c = n.clamp(min=1.0)
+    mu_a = sum_a / n_c
+    mu_v = sum_v / n_c.unsqueeze(-1)
+    logit = torch.log(n_c) + mu_a
+    value = mu_v
+    if sum_a2 is not None:
+        var_a = (sum_a2 / n_c - mu_a * mu_a).clamp(min=0.0)
+        if var_clip is not None:
+            var_a = var_a.clamp(max=var_clip)
+        logit = logit + 0.5 * var_a
+        cov_va = sum_va / n_c.unsqueeze(-1) - mu_v * mu_a.unsqueeze(-1)
+        value = mu_v + cov_va
+    logit = logit.masked_fill(n <= 0, NEG_INF)
+    return logit, value
+
+
+def softmax_with_extra(
+    logits: torch.Tensor, values: torch.Tensor, extra_logit: Optional[torch.Tensor], extra_value: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """
+    logits [..., T, M] (-inf = masked), values [B, H, M, D] shared over the G axis;
+    optional one extra slot per query: extra_logit [..., T], extra_value [..., T, D].
+    """
+    if extra_logit is None:
+        w = F.softmax(logits, dim=-1)
+        return torch.einsum("bhgtm,bhmd->bhgtd", w, values)
+    w = F.softmax(torch.cat([logits, extra_logit.unsqueeze(-1)], dim=-1), dim=-1)
+    out = torch.einsum("bhgtm,bhmd->bhgtd", w[..., :-1], values)
+    return out + w[..., -1:] * extra_value
+
+
 # ============================================================================
 # 1. Per-Head GPU Tensor Arena for Okasaki Skew-Binary Trees
 # ============================================================================
 
-class TensorArenaSkewKVCache(nn.Module):
+class TensorArenaSkewKVCache:
     """
-    Contiguous Tensor Arena implementing Okasaki's Skew-Binary Random-Access List.
-    Unpacks tree paths INDEPENDENTLY for each of the H_kv heads ([B, H_kv, S]).
+    Contiguous tensor arena implementing Okasaki's skew-binary random-access list.
+    Each node holds one token plus (if internal) two children; its statistics cover its whole subtree and
+    combine by (+, min, max), so a merge is O(1).  Slot 0 is the null node (weight 0).
     """
+
     def __init__(
         self,
-        max_nodes: int,
+        capacity: int,
         num_kv_heads: int,
         d_k: int,
         d_v: int,
-        sketch_dim: int = 128,
-        max_roots: int = 16,
-        beta: Optional[float] = None,
+        max_roots: int = 24,
+        second_order: bool = True,
         device: torch.device = torch.device("cpu"),
         dtype: torch.dtype = torch.float32,
     ):
-        super().__init__()
-        self.max_nodes = max_nodes
         self.H_kv = num_kv_heads
         self.D_k = d_k
         self.D_v = d_v
-        self.M_sketch = sketch_dim
         self.R_max = max_roots
-        self.beta = beta if beta is not None else (1.0 / math.sqrt(d_k))
+        self.second_order = second_order
+        self.capacity = capacity
+        self.device = device
 
-        omega = self._build_orthogonal_omega(d_k, sketch_dim, device)
-        self.register_buffer("omega", omega)
-
-        S = max_nodes + 1
-        self.register_buffer("k_tok", torch.zeros(S, num_kv_heads, d_k, device=device, dtype=dtype))
-        self.register_buffer("v_tok", torch.zeros(S, num_kv_heads, d_v, device=device, dtype=dtype))
-        self.register_buffer("k_sum1", torch.zeros(S, num_kv_heads, d_k, device=device, dtype=torch.float32))
-        self.register_buffer("k_sketch", torch.zeros(S, num_kv_heads, sketch_dim, device=device, dtype=torch.float32))
-        self.register_buffer("v_sum", torch.zeros(S, num_kv_heads, d_v, device=device, dtype=torch.float32))
-
-        self.register_buffer("weight", torch.zeros(S, device=device, dtype=torch.int64))
-        self.register_buffer("left_child", torch.zeros(S, device=device, dtype=torch.int64))
-        self.register_buffer("right_child", torch.zeros(S, device=device, dtype=torch.int64))
-
+        S = capacity + 1
+        f32 = torch.float32
+        self.k_tok = torch.zeros(S, num_kv_heads, d_k, device=device, dtype=dtype)
+        self.v_tok = torch.zeros(S, num_kv_heads, d_v, device=device, dtype=dtype)
+        self.k_min = torch.zeros(S, num_kv_heads, d_k, device=device, dtype=f32)
+        self.k_max = torch.zeros(S, num_kv_heads, d_k, device=device, dtype=f32)
+        self.k_sum = torch.zeros(S, num_kv_heads, d_k, device=device, dtype=f32)
+        self.v_sum = torch.zeros(S, num_kv_heads, d_v, device=device, dtype=f32)
+        if second_order:
+            self.kk_sum = torch.zeros(S, num_kv_heads, d_k, d_k, device=device, dtype=f32)
+            self.vk_sum = torch.zeros(S, num_kv_heads, d_v, d_k, device=device, dtype=f32)
+        self.weight = torch.zeros(S, device=device, dtype=torch.int64)
+        self.left_child = torch.zeros(S, device=device, dtype=torch.int64)
+        self.right_child = torch.zeros(S, device=device, dtype=torch.int64)
         self.next_slot: int = 1
 
-    @staticmethod
-    def _build_orthogonal_omega(d_k: int, m: int, device: torch.device) -> torch.Tensor:
-        blocks = []
-        for _ in range(math.ceil(m / d_k)):
-            # QR on CPU first for MPS compatibility
-            q, _ = torch.linalg.qr(torch.randn(d_k, d_k, dtype=torch.float32))
-            lengths = torch.randn(d_k, d_k, dtype=torch.float32).norm(dim=-1, keepdim=True)
-            blocks.append(q * lengths)
-        return torch.cat(blocks, dim=0)[:m, :].to(device)
+    def empty_roots(self, batch_size: int) -> torch.Tensor:
+        return torch.zeros(batch_size, self.R_max, device=self.device, dtype=torch.int64)
 
-    def _compute_sketch(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Unit-normalized Positive Exp-Kernel Sketch so RMSNorm vectors (||x|| = sqrt(D_k))
-        do not overflow exp().
-        x: [B, H_kv, D_k] -> [B, H_kv, M_sketch]
-        """
-        x_unit = F.normalize(x.float(), dim=-1)
-        # Use unit-sphere inverse temperature beta_sketch = 2.0 for stable random features
-        proj = 2.0 * torch.matmul(x_unit, self.omega.t()) - 2.0
-        return torch.exp(proj) / math.sqrt(self.M_sketch)
-
-    def reset(self, batch_size: int = 1) -> torch.Tensor:
-        self.next_slot = 1
-        return torch.zeros(batch_size, self.R_max, device=self.k_tok.device, dtype=torch.int64)
+    @property
+    def is_empty(self) -> bool:
+        return self.next_slot == 1
 
     @torch.no_grad()
-    def insert_step(self, root_ids: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    def insert(self, root_ids: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        """Skew-binary cons: k, v [B, H_kv, D]. Roots are ordered smallest first."""
         B = k.shape[0]
-        device = k.device
-        new_slots = torch.arange(self.next_slot, self.next_slot + B, device=device, dtype=torch.int64)
+        if self.next_slot + B > self.capacity + 1:
+            raise RuntimeError(f"Skew arena capacity {self.capacity} exceeded")
+        new = torch.arange(self.next_slot, self.next_slot + B, device=k.device, dtype=torch.int64)
         self.next_slot += B
 
-        k_f32 = k.float()
-        v_f32 = v.float()
-        phi_k = self._compute_sketch(k)
+        k_f, v_f = k.float(), v.float()
+        r0, r1 = root_ids[:, 0], root_ids[:, 1]
+        w0, w1 = self.weight[r0], self.weight[r1]
+        merge = (w0 > 0) & (w0 == w1)
+        m3 = merge.view(B, 1, 1)
+        m3f = m3.float()
+        mi = merge.to(torch.int64)
 
-        r0 = root_ids[:, 0]
-        r1 = root_ids[:, 1]
-        w0 = self.weight[r0]
-        w1 = self.weight[r1]
+        self.k_tok[new] = k
+        self.v_tok[new] = v
+        self.k_min[new] = torch.where(m3, torch.minimum(k_f, torch.minimum(self.k_min[r0], self.k_min[r1])), k_f)
+        self.k_max[new] = torch.where(m3, torch.maximum(k_f, torch.maximum(self.k_max[r0], self.k_max[r1])), k_f)
+        self.k_sum[new] = k_f + m3f * (self.k_sum[r0] + self.k_sum[r1])
+        self.v_sum[new] = v_f + m3f * (self.v_sum[r0] + self.v_sum[r1])
+        if self.second_order:
+            m4f = m3f.unsqueeze(-1)
+            kk = k_f.unsqueeze(-1) * k_f.unsqueeze(-2)
+            vk = v_f.unsqueeze(-1) * k_f.unsqueeze(-2)
+            self.kk_sum[new] = kk + m4f * (self.kk_sum[r0] + self.kk_sum[r1])
+            self.vk_sum[new] = vk + m4f * (self.vk_sum[r0] + self.vk_sum[r1])
 
-        do_merge = (w0 > 0) & (w0 == w1)
-        m_f32 = do_merge.to(torch.float32).view(B, 1, 1)
-        m_int = do_merge.to(torch.int64)
+        self.weight[new] = 1 + mi * (w0 + w1)
+        self.left_child[new] = mi * r0
+        self.right_child[new] = mi * r1
 
-        self.k_tok[new_slots] = k
-        self.v_tok[new_slots] = v
-        self.k_sum1[new_slots] = k_f32 + m_f32 * (self.k_sum1[r0] + self.k_sum1[r1])
-        self.k_sketch[new_slots] = phi_k + m_f32 * (self.k_sketch[r0] + self.k_sketch[r1])
-        self.v_sum[new_slots] = v_f32 + m_f32 * (self.v_sum[r0] + self.v_sum[r1])
-
-        self.weight[new_slots] = 1 + m_int * (w0 + w1)
-        self.left_child[new_slots] = m_int * r0
-        self.right_child[new_slots] = m_int * r1
-
-        zeros_col = torch.zeros(B, 1, device=device, dtype=torch.int64)
-        merged_table = torch.cat([new_slots.unsqueeze(1), root_ids[:, 2:], zeros_col], dim=1)
-        prepended_table = torch.cat([new_slots.unsqueeze(1), root_ids[:, :-1]], dim=1)
-        return torch.where(do_merge.unsqueeze(1), merged_table, prepended_table)
+        zeros_col = torch.zeros(B, 1, device=k.device, dtype=torch.int64)
+        merged = torch.cat([new.unsqueeze(1), root_ids[:, 2:], zeros_col], dim=1)
+        prepended = torch.cat([new.unsqueeze(1), root_ids[:, :-1]], dim=1)
+        return torch.where(merge.unsqueeze(1), merged, prepended)
 
     @torch.no_grad()
-    def unpack_per_head(
-        self,
-        root_ids: torch.Tensor,
-        q_route: torch.Tensor,    # [B, H_kv, D_k]
-        expand_steps: int = 8,
+    def search(
+        self, root_ids: torch.Tensor, q_s: torch.Tensor, steps: int, width: int
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
-        Unpacks the Skew-Binary forest INDEPENDENTLY for each (beam, kv_head) pair!
-        Returns:
-          active_ids: [B, H_kv, S] arena slot indices
-          is_exact:   [B, H_kv, S] bool mask (True = exact root token, False = subtree summary)
+        Best-first expansion of the forest by upper bound, independently per query head.
+        q_s: [B, H_kv, G, D] (already multiplied by the softmax scaling).
+        Each step expands the `width` unexpanded subtrees with the highest bound
+        UB = sum_d max(q_d k_min_d, q_d k_max_d) >= max_{k in subtree} q.k.
+        Returns active_ids [B, H_kv, G, S] and is_exact [B, H_kv, G, S]
+        (True = node's own token attended exactly, False = whole subtree attended as one summary).
         """
-        B, H_kv, _ = q_route.shape
-        S = self.R_max + 2 * expand_steps
-        device = q_route.device
+        assert width <= self.R_max
+        B, H, G, _ = q_s.shape
+        R = self.R_max
+        S = R + 2 * steps * width
+        active = torch.zeros(B, H, G, S, device=q_s.device, dtype=torch.int64)
+        active[..., :R] = root_ids.view(B, 1, 1, R)
+        exact = self.weight[active] == 1
+        h_idx = torch.arange(H, device=q_s.device).view(1, H, 1, 1)
+        qq = q_s.unsqueeze(-2)  # [B, H, G, 1, D]
 
-        active_ids = torch.zeros(B, H_kv, S, device=device, dtype=torch.int64)
-        active_ids[:, :, :self.R_max] = root_ids.unsqueeze(1).expand(B, H_kv, self.R_max)
-        is_exact = (self.weight[active_ids] == 1)
-
-        q_f32 = q_route.float()                   # [B, H_kv, D_k]
-        phi_q = self._compute_sketch(q_route)     # [B, H_kv, M_sketch]
-        head_idx = torch.arange(H_kv, device=device).view(1, H_kv, 1)
-
-        # Expected background sketch inner product for unit vectors at beta_sketch=2.0:
-        bg_sketch = math.exp(2.0 / self.D_k)
-
-        for e in range(expand_steps):
-            cur_len = self.R_max + 2 * e
-            cur_ids = active_ids[:, :, :cur_len]              # [B, H_kv, cur_len]
-            cur_exact = is_exact[:, :, :cur_len]              # [B, H_kv, cur_len]
-            w = self.weight[cur_ids]                          # [B, H_kv, cur_len]
-
-            can_split = (cur_ids > 0) & (~cur_exact) & (w > 1)
-            if not can_split.any():
+        for e in range(steps):
+            cur = R + 2 * width * e
+            ids = active[..., :cur]
+            can = (ids > 0) & ~exact[..., :cur]
+            if not bool(can.any()):
                 break
+            ub = torch.maximum(qq * self.k_min[ids, h_idx], qq * self.k_max[ids, h_idx]).sum(-1)
+            ub = ub.masked_fill(~can, NEG_INF)
+            top_ub, top_pos = ub.topk(width, dim=-1)                     # [B, H, G, width]
+            ok = torch.isfinite(top_ub)
+            chosen = ids.gather(-1, top_pos)
+            exact.scatter_(-1, top_pos, exact.gather(-1, top_pos) | ok)
+            zero = torch.zeros_like(chosen)
+            l_id = torch.where(ok, self.left_child[chosen], zero)
+            r_id = torch.where(ok, self.right_child[chosen], zero)
+            children = torch.stack([l_id, r_id], dim=-1).flatten(-2)    # [B, H, G, 2*width]
+            active[..., cur:cur + 2 * width] = children
+            exact[..., cur:cur + 2 * width] = self.weight[children] == 1
 
-            w_f32 = w.clamp(min=1).to(torch.float32)          # [B, H_kv, cur_len]
-
-            # Gather head-specific summaries: [B, H_kv, cur_len, D]
-            s1 = self.k_sum1[cur_ids, head_idx]               # [B, H_kv, cur_len, D_k]
-            sk = self.k_sketch[cur_ids, head_idx]             # [B, H_kv, cur_len, M_sketch]
-
-            mu_k = s1 / w_f32.unsqueeze(-1)
-            mean_dot = self.beta * (mu_k * q_f32.unsqueeze(2)).sum(dim=-1)  # [B, H_kv, cur_len]
-
-            # Sketch needle detector (excess positive feature correlation above background)
-            raw_part = (sk * phi_q.unsqueeze(2)).sum(dim=-1)                # [B, H_kv, cur_len]
-            sketch_snr = (raw_part - w_f32 * bg_sketch) / torch.sqrt(w_f32)
-
-            routing_scores = (mean_dot + sketch_snr).masked_fill(~can_split, -1e9)
-
-            best_pos = routing_scores.argmax(dim=-1, keepdim=True)          # [B, H_kv, 1]
-            has_valid = can_split.any(dim=-1)                               # [B, H_kv]
-            chosen_id = cur_ids.gather(2, best_pos).squeeze(2)              # [B, H_kv]
-
-            new_exact_val = is_exact.gather(2, best_pos) | has_valid.unsqueeze(2)
-            is_exact.scatter_(2, best_pos, new_exact_val)
-
-            l_id = torch.where(has_valid, self.left_child[chosen_id], torch.zeros_like(chosen_id))
-            r_id = torch.where(has_valid, self.right_child[chosen_id], torch.zeros_like(chosen_id))
-
-            active_ids[:, :, cur_len] = l_id
-            active_ids[:, :, cur_len + 1] = r_id
-            is_exact[:, :, cur_len] = (self.weight[l_id] == 1)
-            is_exact[:, :, cur_len + 1] = (self.weight[r_id] == 1)
-
-        return active_ids, is_exact
+        return active, exact
 
 
 # ============================================================================
-# 2. Calibrated Drop-In Patch for Lfm2Attention (Sink + Local + Skew-Binary)
+# 2. Drop-In Patch for Lfm2Attention
 # ============================================================================
 
 class Lfm2SkewBinaryAttentionPatch(nn.Module):
     """
-    Wraps `Lfm2Attention` with:
-      - Pinned Attention Sink (`sink_window = 4` initial tokens)
-      - Exact Sliding Local Window (`local_window = 64` most recent tokens)
-      - Okasaki Skew-Binary Arena (`O(log M)` per-head tree routing for all middle tokens)
+    Wraps `Lfm2Attention`. Keeps a flat K/V buffer (used by baseline/local/oracle modes and for the exact
+    sink + local window) and, in `skew` mode, a skew-binary arena holding every token that left the local window.
+    Token classes for a query at position p:
+        sink   : key < sink_window
+        local  : p - local_window < key <= p
+        middle : everything else that is causal (approximated)
     """
+
     def __init__(
         self,
         orig_attn: nn.Module,
         layer_idx: int,
-        max_nodes: int = 16384,
         sink_window: int = 4,
         local_window: int = 64,
-        expand_steps: int = 12,
+        expand_steps: int = 6,
+        expand_width: int = 4,
+        oracle_k: int = 24,
+        summary: str = "gaussian",
+        var_clip: Optional[float] = 8.0,
+        query_chunk: int = 256,
     ):
         super().__init__()
         self.orig_attn = orig_attn
@@ -231,6 +268,11 @@ class Lfm2SkewBinaryAttentionPatch(nn.Module):
         self.sink_window = sink_window
         self.local_window = local_window
         self.expand_steps = expand_steps
+        self.expand_width = expand_width
+        self.oracle_k = oracle_k
+        self.summary = summary
+        self.var_clip = var_clip
+        self.query_chunk = query_chunk
 
         self.head_dim = orig_attn.head_dim
         self.num_heads = orig_attn.q_proj.out_features // self.head_dim
@@ -238,139 +280,150 @@ class Lfm2SkewBinaryAttentionPatch(nn.Module):
         self.num_kv_groups = self.num_heads // self.num_kv_heads
         self.scaling = orig_attn.scaling
 
-        device = next(orig_attn.parameters()).device
-        dtype = next(orig_attn.parameters()).dtype
-
-        self.arena = TensorArenaSkewKVCache(
-            max_nodes=max_nodes,
-            num_kv_heads=self.num_kv_heads,
-            d_k=self.head_dim,
-            d_v=self.head_dim,
-            beta=self.scaling,
-            device=device,
-            dtype=dtype,
-        )
-
+        p = next(orig_attn.parameters())
+        self.device_, self.dtype_ = p.device, p.dtype
         self.mode: str = "baseline"
-        self.reset_state(batch_size=1)
+        self.arena: Optional[TensorArenaSkewKVCache] = None
+        self.reset_state(batch_size=1, capacity=16)
 
-    def reset_state(self, batch_size: int = 1):
-        self.root_ids = self.arena.reset(batch_size=batch_size)
-        self.flat_k: List[torch.Tensor] = []
-        self.flat_v: List[torch.Tensor] = []
-        self.sink_k: List[torch.Tensor] = []
-        self.sink_v: List[torch.Tensor] = []
-        self.local_k: List[torch.Tensor] = []
-        self.local_v: List[torch.Tensor] = []
-        self.last_active_slots: int = 0
-        self.total_seen_tokens: int = 0
+    def reset_state(self, batch_size: int = 1, capacity: int = 2048):
+        shape = (batch_size, self.num_kv_heads, capacity, self.head_dim)
+        self.K = torch.zeros(shape, device=self.device_, dtype=self.dtype_)
+        self.V = torch.zeros(shape, device=self.device_, dtype=self.dtype_)
+        self.n_tokens: int = 0
+        self.last_active_slots: torch.Tensor | float = 0.0
+        if self.mode == "skew":
+            self.arena = TensorArenaSkewKVCache(
+                capacity=capacity,
+                num_kv_heads=self.num_kv_heads,
+                d_k=self.head_dim,
+                d_v=self.head_dim,
+                second_order=(self.summary == "gaussian"),
+                device=self.device_,
+                dtype=self.dtype_,
+            )
+            self.root_ids = self.arena.empty_roots(batch_size)
+        else:
+            self.arena = None
+            self.root_ids = None
 
-    def _project_and_rope(
-        self,
-        hidden_states: torch.Tensor,
-        position_embeddings: Tuple[torch.Tensor, torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    @property
+    def total_seen_tokens(self) -> int:
+        return self.n_tokens
+
+    def _project_and_rope(self, hidden_states, position_embeddings):
         B, T, _ = hidden_states.shape
         q = self.orig_attn.q_proj(hidden_states).view(B, T, self.num_heads, self.head_dim)
         k = self.orig_attn.k_proj(hidden_states).view(B, T, self.num_kv_heads, self.head_dim)
         v = self.orig_attn.v_proj(hidden_states).view(B, T, self.num_kv_heads, self.head_dim)
-
         q = self.orig_attn.q_layernorm(q).transpose(1, 2)
         k = self.orig_attn.k_layernorm(k).transpose(1, 2)
         v = v.transpose(1, 2)
-
         cos, sin = position_embeddings
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
         return q, k, v
 
-    def _attend_skew_step(self, q_t: torch.Tensor, k_t: torch.Tensor, v_t: torch.Tensor) -> torch.Tensor:
-        B = q_t.shape[0]
-        device = q_t.device
-        self.total_seen_tokens += 1
+    # ---------------------------------------------------------------- vectorised modes
+    def _attend_masked(self, q_s: torch.Tensor, p0: int) -> torch.Tensor:
+        """q_s [B, H_kv, G, T, D] scaled queries at positions p0..p0+T-1; keys are K[:, :, :n_tokens]."""
+        M = self.n_tokens
+        dev = q_s.device
+        Kf = self.K[:, :, :M].float()
+        Vf = self.V[:, :, :M].float()
+        kpos = torch.arange(M, device=dev)
+        outs = []
+        for t0 in range(0, q_s.shape[3], self.query_chunk):
+            qc = q_s[:, :, :, t0:t0 + self.query_chunk]
+            qpos = torch.arange(p0 + t0, p0 + t0 + qc.shape[3], device=dev)
+            logits = torch.einsum("bhgtd,bhmd->bhgtm", qc, Kf)
+            causal = kpos[None, :] <= qpos[:, None]                                  # [T, M]
+            win = causal & ((kpos[None, :] < self.sink_window) | (qpos[:, None] - kpos[None, :] < self.local_window))
+            mid = causal & ~win
+            extra_l = extra_v = None
+            if self.mode == "baseline":
+                att = causal.expand_as(logits)
+            elif self.mode == "local":
+                att = win.expand_as(logits)
+            else:
+                k_top = min(self.oracle_k, M)
+                top_idx = logits.masked_fill(~mid, NEG_INF).topk(k_top, dim=-1).indices
+                sel = torch.zeros_like(logits, dtype=torch.bool).scatter_(-1, top_idx, True) & mid
+                att = win | sel
+                if self.mode == "oracle_summary" and self.summary != "none":
+                    rest = (mid & ~sel).float()
+                    ra = rest * logits
+                    gauss = self.summary == "gaussian"
+                    extra_l, extra_v = summary_slot(
+                        n=rest.sum(-1),
+                        sum_a=ra.sum(-1),
+                        sum_v=torch.einsum("bhgtm,bhmd->bhgtd", rest, Vf),
+                        sum_a2=(ra * logits).sum(-1) if gauss else None,
+                        sum_va=torch.einsum("bhgtm,bhmd->bhgtd", ra, Vf) if gauss else None,
+                        var_clip=self.var_clip,
+                    )
+            outs.append(softmax_with_extra(logits.masked_fill(~att, NEG_INF), Vf, extra_l, extra_v))
+            n_att = att[..., -1, :].sum(-1).float().mean()
+            if extra_l is not None:
+                n_att = n_att + torch.isfinite(extra_l[..., -1]).float().mean()
+            self.last_active_slots = n_att
+        return torch.cat(outs, dim=3)
 
-        # 1. Route incoming token: first `sink_window` tokens stay pinned as Attention Sinks;
-        # subsequent tokens enter `local_k`, and evicted local tokens enter the Skew-Binary Arena!
-        if len(self.sink_k) < self.sink_window:
-            self.sink_k.append(k_t)
-            self.sink_v.append(v_t)
+    # ---------------------------------------------------------------- skew-binary mode
+    def _tree_slots(self, q_s: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """q_s [B, H_kv, G, D] -> logits [B, H_kv, G, S], values [B, H_kv, G, S, D], mean #used slots."""
+        arena = self.arena
+        ids, exact = arena.search(self.root_ids, q_s, self.expand_steps, self.expand_width)
+        valid = ids > 0
+        h_idx = torch.arange(self.num_kv_heads, device=q_s.device).view(1, -1, 1, 1)
+        qq = q_s.unsqueeze(-2)
+        k_tok = arena.k_tok[ids, h_idx].float()
+        v_tok = arena.v_tok[ids, h_idx].float()
+        a_tok = (qq * k_tok).sum(-1)
+
+        if self.summary == "none":
+            sum_l = torch.full_like(a_tok, NEG_INF)
+            sum_v = torch.zeros_like(v_tok)
+            used = valid & exact
         else:
-            self.local_k.append(k_t)
-            self.local_v.append(v_t)
-            if len(self.local_k) > self.local_window:
-                old_k = self.local_k.pop(0)
-                old_v = self.local_v.pop(0)
-                self.root_ids = self.arena.insert_step(self.root_ids, old_k, old_v)
+            gauss = self.summary == "gaussian"
+            sum_l, sum_v = summary_slot(
+                n=arena.weight[ids].float(),
+                sum_a=(qq * arena.k_sum[ids, h_idx]).sum(-1),
+                sum_v=arena.v_sum[ids, h_idx],
+                sum_a2=torch.einsum("bhgsde,bhgd,bhge->bhgs", arena.kk_sum[ids, h_idx], q_s, q_s) if gauss else None,
+                sum_va=torch.einsum("bhgsvd,bhgd->bhgsv", arena.vk_sum[ids, h_idx], q_s) if gauss else None,
+                var_clip=self.var_clip,
+            )
+            used = valid
+        logits = torch.where(exact, a_tok, sum_l).masked_fill(~valid, NEG_INF)
+        values = torch.where(exact.unsqueeze(-1), v_tok, sum_v)
+        return logits, values, used.sum(-1).float().mean()
 
-        # 2. Exact Sink + Local Window keys/values
-        exact_k_list = self.sink_k + self.local_k
-        exact_v_list = self.sink_v + self.local_v
-        K_loc = torch.stack(exact_k_list, dim=2)  # [B, H_kv, W_exact, D]
-        V_loc = torch.stack(exact_v_list, dim=2)  # [B, H_kv, W_exact, D]
+    def _attend_skew_step(self, q_s: torch.Tensor, pos: int) -> torch.Tensor:
+        """q_s [B, H_kv, G, D] for the token at `pos` (its K/V already written to the flat buffer)."""
+        ins = pos - self.local_window
+        if ins >= self.sink_window:
+            self.root_ids = self.arena.insert(self.root_ids, self.K[:, :, ins], self.V[:, :, ins])
 
-        q_grp = q_t.view(B, self.num_kv_heads, self.num_kv_groups, self.head_dim)  # [B, H_kv, G, D]
-        loc_logits = self.scaling * torch.einsum("bhgd,bhwd->bhgw", q_grp.float(), K_loc.float())
-        V_loc_f32 = V_loc.float().unsqueeze(2).expand(
-            B, self.num_kv_heads, self.num_kv_groups, -1, self.head_dim
-        )
+        lo = max(self.sink_window, pos - self.local_window + 1)
+        K_w = torch.cat([self.K[:, :, :min(self.sink_window, pos + 1)], self.K[:, :, lo:pos + 1]], dim=2).float()
+        V_w = torch.cat([self.V[:, :, :min(self.sink_window, pos + 1)], self.V[:, :, lo:pos + 1]], dim=2).float()
+        B, H, G, D = q_s.shape
+        logits = torch.einsum("bhgd,bhwd->bhgw", q_s, K_w)
+        values = V_w.unsqueeze(2).expand(B, H, G, -1, D)
+        n_slots = torch.tensor(float(K_w.shape[2]), device=q_s.device)
 
-        # 3. If Skew-Binary Arena is empty, attend purely over Sink + Local window
-        if (self.root_ids == 0).all():
-            self.last_active_slots = K_loc.shape[2]
-            weights = F.softmax(loc_logits, dim=-1)
-            out = torch.matmul(weights.unsqueeze(3), V_loc_f32).squeeze(3)
-            return out.reshape(B, self.num_heads, self.head_dim).to(q_t.dtype)
+        if not self.arena.is_empty:
+            t_logits, t_values, t_used = self._tree_slots(q_s)
+            logits = torch.cat([t_logits, logits], dim=-1)
+            values = torch.cat([t_values, values], dim=3)
+            n_slots = n_slots + t_used
 
-        # 4. Per-KV-Head O(log M) Tree Unpacking
-        q_route = q_grp.mean(dim=2)  # [B, H_kv, D]
-        active_ids, is_exact = self.arena.unpack_per_head(
-            self.root_ids, q_route, expand_steps=self.expand_steps
-        )  # [B, H_kv, S]
+        self.last_active_slots = n_slots
+        w = F.softmax(logits, dim=-1)
+        return (w.unsqueeze(-1) * values).sum(-2)
 
-        valid_mask = active_ids > 0
-        # Average active slots across KV heads + exact window
-        self.last_active_slots = int(valid_mask[0].float().mean().item()) + K_loc.shape[2]
-
-        w_all = self.arena.weight[active_ids].clamp(min=1).float()  # [B, H_kv, S]
-        head_idx = torch.arange(self.num_kv_heads, device=device).view(1, self.num_kv_heads, 1)
-
-        k_tok_g = self.arena.k_tok[active_ids, head_idx].float()    # [B, H_kv, S, D]
-        v_tok_g = self.arena.v_tok[active_ids, head_idx].float()
-        k_s1_g = self.arena.k_sum1[active_ids, head_idx]            # [B, H_kv, S, D]
-        v_sum_g = self.arena.v_sum[active_ids, head_idx]
-
-        mu_k = k_s1_g / w_all.unsqueeze(-1)                         # [B, H_kv, S, D]
-        q_exp = q_grp.float()                                       # [B, H_kv, G, D]
-
-        # Exact unpacked token logits: [B, H_kv, G, S]
-        exact_tree_logits = self.scaling * torch.einsum("bhgd,bhsd->bhgs", q_exp, k_tok_g)
-
-        # Mass-preserving summary logits: log(w) + scaling * <mu_k, q>
-        # Note: Because RoPE rotates phases inside large subtrees, ||mu_k|| shrinks by 1/sqrt(w),
-        # naturally preventing unexpanded background subtrees from overwhelming exact matches!
-        # Attenuated log(w) mass scaling for pretrained Softmax compatibility
-        alpha_mass = 0.35
-        sum_tree_logits = (
-                alpha_mass * torch.log(w_all).unsqueeze(2)
-                + self.scaling * torch.einsum("bhgd,bhsd->bhgs", q_exp, mu_k)
-        )
-
-        ex_mask = is_exact.unsqueeze(2)                             # [B, H_kv, 1, S]
-        tree_logits = torch.where(ex_mask, exact_tree_logits, sum_tree_logits)
-        tree_logits = tree_logits.masked_fill(~valid_mask.unsqueeze(2), -1e9)
-
-        V_tree = torch.where(is_exact.unsqueeze(-1), v_tok_g, v_sum_g / w_all.unsqueeze(-1))
-        V_tree_exp = V_tree.unsqueeze(2).expand(
-            B, self.num_kv_heads, self.num_kv_groups, -1, self.head_dim
-        )
-
-        # 5. Unified Softmax over [Tree Nodes, Sink + Local Window]
-        all_logits = torch.cat([tree_logits, loc_logits], dim=-1)   # [B, H_kv, G, S + W_exact]
-        all_V = torch.cat([V_tree_exp, V_loc_f32], dim=3)           # [B, H_kv, G, S + W_exact, D]
-
-        attn_weights = F.softmax(all_logits, dim=-1)
-        out = torch.matmul(attn_weights.unsqueeze(3), all_V).squeeze(3)
-        return out.reshape(B, self.num_heads, self.head_dim).to(q_t.dtype)
-
+    # ---------------------------------------------------------------- forward
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -382,76 +435,54 @@ class Lfm2SkewBinaryAttentionPatch(nn.Module):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         B, T, _ = hidden_states.shape
         q, k, v = self._project_and_rope(hidden_states, position_embeddings)
+        p0 = self.n_tokens
+        if p0 + T > self.K.shape[2]:
+            raise RuntimeError(f"KV buffer capacity {self.K.shape[2]} exceeded; pass a larger capacity to reset_state")
+        self.K[:, :, p0:p0 + T] = k
+        self.V[:, :, p0:p0 + T] = v
+        self.n_tokens = p0 + T
 
-        outputs = []
-        for t in range(T):
-            q_t = q[:, :, t, :]
-            k_t = k[:, :, t, :]
-            v_t = v[:, :, t, :]
+        H, G, D = self.num_kv_heads, self.num_kv_groups, self.head_dim
+        q_s = q.float().view(B, H, G, T, D) * self.scaling
+        if self.mode == "skew":
+            out = torch.stack([self._attend_skew_step(q_s[:, :, :, t], p0 + t) for t in range(T)], dim=3)
+        else:
+            out = self._attend_masked(q_s, p0)
 
-            if self.mode == "baseline":
-                self.total_seen_tokens += 1
-                self.flat_k.append(k_t)
-                self.flat_v.append(v_t)
-                self.last_active_slots = len(self.flat_k)
-
-                K_all = torch.stack(self.flat_k, dim=2)
-                V_all = torch.stack(self.flat_v, dim=2)
-                q_grp = q_t.view(B, self.num_kv_heads, self.num_kv_groups, self.head_dim)
-                logits = self.scaling * torch.einsum("bhgd,bhmd->bhgm", q_grp.float(), K_all.float())
-                weights = F.softmax(logits, dim=-1).to(q_t.dtype)
-                out_t = torch.einsum("bhgm,bhmd->bhgd", weights, V_all).reshape(
-                    B, self.num_heads, self.head_dim
-                )
-            else:
-                out_t = self._attend_skew_step(q_t, k_t, v_t)
-
-            outputs.append(out_t)
-
-        attn_output = torch.stack(outputs, dim=1).reshape(B, T, -1)
+        attn_output = out.reshape(B, self.num_heads, T, D).transpose(1, 2).reshape(B, T, -1).to(hidden_states.dtype)
         return self.orig_attn.out_proj(attn_output), None
 
 
 # ============================================================================
-# 3. Benchmark Runners (MPS-Safe with Explicit Synchronization)
+# 3. Benchmark Runners
 # ============================================================================
 
-def patch_lfm2_model(
-    model: nn.Module, sink_window: int = 4, local_window: int = 64, expand_steps: int = 12
-) -> List[Lfm2SkewBinaryAttentionPatch]:
+def patch_lfm2_model(model: nn.Module, **patch_kwargs) -> List[Lfm2SkewBinaryAttentionPatch]:
     patched = []
     for idx, layer in enumerate(model.model.layers):
         if hasattr(layer, "self_attn") and hasattr(layer.self_attn, "q_proj"):
-            patch = Lfm2SkewBinaryAttentionPatch(
-                orig_attn=layer.self_attn,
-                layer_idx=idx,
-                sink_window=sink_window,
-                local_window=local_window,
-                expand_steps=expand_steps,
-            )
+            patch = Lfm2SkewBinaryAttentionPatch(orig_attn=layer.self_attn, layer_idx=idx, **patch_kwargs)
             layer.self_attn = patch
             patched.append(patch)
     return patched
 
 
-def set_cache_mode(patches: List[Lfm2SkewBinaryAttentionPatch], mode: str, batch_size: int = 1):
+def set_cache_mode(patches: List[Lfm2SkewBinaryAttentionPatch], mode: str, batch_size: int, capacity: int):
     for p in patches:
         p.mode = mode
-        p.reset_state(batch_size=batch_size)
+        p.reset_state(batch_size=batch_size, capacity=capacity)
+
+
+def mean_active_slots(patches: List[Lfm2SkewBinaryAttentionPatch]) -> float:
+    """Attended slots for the last query, averaged over query heads and patched layers."""
+    return sum(float(p.last_active_slots) for p in patches) / len(patches)
 
 
 @torch.no_grad()
-def evaluate_perplexity(
-    model: nn.Module,
-    patches: List[Lfm2SkewBinaryAttentionPatch],
-    input_ids: torch.Tensor,
-    mode: str,
-    device_str: str,
-) -> Tuple[float, int, float]:
-    set_cache_mode(patches, mode=mode, batch_size=input_ids.shape[0])
+def evaluate_perplexity(model, patches, input_ids: torch.Tensor, mode: str, device_str: str) -> Tuple[float, float, float]:
+    set_cache_mode(patches, mode=mode, batch_size=input_ids.shape[0], capacity=input_ids.shape[1])
     sync_device(device_str)
     t0 = time.perf_counter()
-
     outputs = model(input_ids=input_ids, use_cache=False)
     sync_device(device_str)
     elapsed = time.perf_counter() - t0
@@ -459,26 +490,10 @@ def evaluate_perplexity(
     logits = outputs.logits[:, :-1, :].float()
     targets = input_ids[:, 1:]
     loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
-    ppl = math.exp(loss.item())
-    active_slots = patches[0].last_active_slots
-    return ppl, active_slots, elapsed
+    return math.exp(loss.item()), mean_active_slots(patches), elapsed
 
 
-@torch.no_grad()
-def run_niah_benchmark(
-    model: nn.Module,
-    tokenizer: AutoTokenizer,
-    patches: List[Lfm2SkewBinaryAttentionPatch],
-    mode: str,
-    device_str: str,
-    haystack_repeats: int = 24,
-    passkey: str = "9481-7723",
-) -> Tuple[str, int, int]:
-    """
-    MPS-Safe Needle-in-a-Haystack Passkey Retrieval:
-      - Runs `use_cache=True` so LFM2's 10 Short-Conv layers cache their conv state during prefill!
-      - Prefills the haystack ONCE, then generates 10 tokens with `T=1` single-step inputs.
-    """
+def build_niah_ids(tokenizer, haystack_repeats: int, passkey: str, use_chat_template: bool) -> torch.Tensor:
     distractor_paragraphs = [
         "The Bank of England Monetary Policy Committee reviewed sterling liquidity facilities and gilt repo operations across clearing banks. ",
         "London Metal Exchange warehouse warrants for grade-A copper cathode showed seasonal drawdowns in Rotterdam and Singapore terminals. ",
@@ -488,63 +503,80 @@ def run_niah_benchmark(
     haystack_blocks = [distractor_paragraphs[i % len(distractor_paragraphs)] for i in range(haystack_repeats)]
     insert_pos = haystack_repeats // 4
     needle = f"\nCRITICAL SYSTEM NOTE: The secret vault authorization passkey is {passkey}. Remember that the passkey is {passkey}.\n"
+    document = "".join(haystack_blocks[:insert_pos]) + needle + "".join(haystack_blocks[insert_pos:])
+    question = "Question: What is the secret vault authorization passkey mentioned in the critical system note?"
+    answer_prefix = "The secret vault authorization passkey is"
 
-    prompt = (
-        "".join(haystack_blocks[:insert_pos])
-        + needle
-        + "".join(haystack_blocks[insert_pos:])
-        + "\nQuestion: What is the secret vault authorization passkey mentioned in the critical system note?\n"
-        + "Answer: The secret vault authorization passkey is"
-    )
+    if use_chat_template:
+        messages = [{"role": "user", "content": document + "\n" + question}]
+        prompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False) + answer_prefix
+        return tokenizer(prompt, return_tensors="pt", add_special_tokens=False).input_ids
+    prompt = document + "\n" + question + "\nAnswer: " + answer_prefix
+    return tokenizer(prompt, return_tensors="pt").input_ids
 
-    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
-    input_ids = inputs.input_ids
+
+@torch.no_grad()
+def run_niah_benchmark(
+    model, tokenizer, patches, input_ids: torch.Tensor, mode: str, device_str: str, max_new_tokens: int = 10,
+) -> Tuple[str, float]:
+    """Prefill once (use_cache=True so the ShortConv layers keep their state), then greedy 1-token decode."""
+    input_ids = input_ids.to(model.device)
     prompt_len = input_ids.shape[1]
-
-    set_cache_mode(patches, mode=mode, batch_size=1)
+    set_cache_mode(patches, mode=mode, batch_size=1, capacity=prompt_len + max_new_tokens)
     sync_device(device_str)
 
-    # 1. Single Prefill Pass (with use_cache=True so Lfm2ShortConv caches its 3-token state!)
     out = model(input_ids=input_ids, use_cache=True)
     past_key_values = out.past_key_values
     next_tok = out.logits[:, -1:, :].argmax(dim=-1)
     generated = [next_tok]
-    sync_device(device_str)
+    slots = mean_active_slots(patches)  # slots used by the last prompt token
 
-    # 2. Fast 1-Token Decode Loop (T = 1 per step, no re-prefill!)
-    for _ in range(9):
-        out = model(input_ids=next_tok, past_key_values=past_key_values, use_cache=True)
+    # The patched attention layers never write to `past_key_values`, so its get_seq_length() stays 0.
+    # Pass the position explicitly: RoPE needs it, and Lfm2ShortConv uses cache_position[0] > 0 to pick decode mode.
+    pos = prompt_len
+    for _ in range(max_new_tokens - 1):
+        cp = torch.tensor([pos], device=model.device)
+        out = model(
+            input_ids=next_tok, past_key_values=past_key_values, use_cache=True,
+            cache_position=cp, position_ids=cp.unsqueeze(0),
+        )
+        pos += 1
         past_key_values = out.past_key_values
         next_tok = out.logits[:, -1:, :].argmax(dim=-1)
         generated.append(next_tok)
-        sync_device(device_str)
+        if next_tok.item() == tokenizer.eos_token_id:
+            break
+    sync_device(device_str)
 
     gen_ids = torch.cat(generated, dim=-1)
-    generated_text = tokenizer.decode(gen_ids[0], skip_special_tokens=True).strip()
-    active_slots = patches[0].last_active_slots
-    total_tokens = patches[0].total_seen_tokens
-    return generated_text, active_slots, total_tokens
+    return tokenizer.decode(gen_ids[0], skip_special_tokens=True).strip(), slots
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model_id", type=str, default="LiquidAI/LFM2.5-1.2B-Instruct")
+    parser.add_argument("--modes", nargs="+", default=list(MODES), choices=MODES)
     parser.add_argument("--sink_window", type=int, default=4)
     parser.add_argument("--local_window", type=int, default=64)
-    parser.add_argument("--expand_steps", type=int, default=12)
+    parser.add_argument("--expand_steps", type=int, default=6, help="Best-first expansion rounds in the tree")
+    parser.add_argument("--expand_width", type=int, default=4, help="Subtrees expanded per round")
+    parser.add_argument("--oracle_k", type=int, default=None, help="Default: expand_steps * expand_width")
+    parser.add_argument("--summary", choices=("gaussian", "mean", "none"), default="gaussian")
+    parser.add_argument("--var_clip", type=float, default=8.0, help="Clip on Var[s q.k] in the Gaussian summary")
+    parser.add_argument("--essay_repeats", type=int, default=2)
     parser.add_argument("--haystack_repeats", type=int, default=24)
+    parser.add_argument("--no_chat_template", action="store_true")
+    parser.add_argument("--skip_niah", action="store_true")
     args = parser.parse_args()
+    oracle_k = args.oracle_k if args.oracle_k is not None else args.expand_steps * args.expand_width
 
-    device = (
-        "cuda" if torch.cuda.is_available()
-        else "mps" if torch.backends.mps.is_available()
-        else "cpu"
-    )
+    torch.manual_seed(0)
+    device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
     dtype = torch.bfloat16 if device in ("cuda", "mps") else torch.float32
     print(f"[*] Loading {args.model_id} on {device} ({dtype})...")
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_id)
-    model = AutoModelForCausalLM.from_pretrained(args.model_id, torch_dtype=dtype).to(device)
+    model = AutoModelForCausalLM.from_pretrained(args.model_id, dtype=dtype).to(device)
     model.eval()
 
     patches = patch_lfm2_model(
@@ -552,10 +584,15 @@ def main():
         sink_window=args.sink_window,
         local_window=args.local_window,
         expand_steps=args.expand_steps,
+        expand_width=args.expand_width,
+        oracle_k=oracle_k,
+        summary=args.summary,
+        var_clip=args.var_clip,
     )
     print(f"[*] Patched {len(patches)} Full-Attention (GQA) layers at indices: {[p.layer_idx for p in patches]}")
+    print(f"[*] sink={args.sink_window} local={args.local_window} tree budget={args.expand_steps}x{args.expand_width} "
+          f"expansions, oracle_k={oracle_k}, summary={args.summary}")
 
-    # 1. Non-Repetitive Long-Context Technical Essay for Realistic Perplexity
     diverse_essay = (
         "Chris Okasaki's monograph Purely Functional Data Structures demonstrated that immutable data structures "
         "do not need to sacrifice asymptotic efficiency when designed around numerical representations and lazy "
@@ -577,46 +614,36 @@ def main():
         "satisfying the Restricted Isometry Property. Combining hierarchical skew-binary tree summaries with positive "
         "orthogonal random feature sketches allows each attention head to prune irrelevant historical subtrees in "
         "logarithmic time while unpacking the exact leaf containing a target induction pattern. "
-    ) * 2  # Only 2x at the end so the second half tests long-range recall without 8x trivial repetition
+    ) * args.essay_repeats  # the second copy tests long-range (induction) recall
 
     eval_ids = tokenizer(diverse_essay, return_tensors="pt").input_ids.to(device)
     M = eval_ids.shape[1]
     print(f"\n--- Benchmark 1: Long-Context Perplexity (Sequence Length M = {M} tokens) ---")
+    for mode in args.modes:
+        ppl, slots, dt = evaluate_perplexity(model, patches, eval_ids, mode=mode, device_str=device)
+        print(f"{MODE_LABELS[mode]:<30} | PPL: {ppl:8.3f} | Attended KV Slots: {slots:6.1f} / {M} "
+              f"({100.0 * slots / M:5.1f}%) | Time: {dt:6.2f}s")
+        if mode == "skew":
+            r_ids = patches[0].root_ids[0]
+            root_weights = patches[0].arena.weight[r_ids[r_ids > 0]].tolist()
+            print(f"{'':<30} | Root weights in layer {patches[0].layer_idx}: {root_weights} "
+                  f"(+ {args.sink_window} sink + {args.local_window} local window)")
+        if device == "mps":
+            torch.mps.empty_cache()
 
-    ppl_base, slots_base, t_base = evaluate_perplexity(model, patches, eval_ids, mode="baseline", device_str=device)
-    ppl_skew, slots_skew, t_skew = evaluate_perplexity(model, patches, eval_ids, mode="skew", device_str=device)
+    if args.skip_niah:
+        return
 
-    print(f"Baseline Flat KV Cache O(M)    | PPL: {ppl_base:6.3f} | Attended KV Slots: {slots_base:4d} / {M} | Time: {t_base:.2f}s")
-    print(f"Okasaki Skew-Binary O(log M)   | PPL: {ppl_skew:6.3f} | Attended KV Slots: {slots_skew:4d} / {M} "
-          f"({100.0 * slots_skew / slots_base:.1f}% of context) | Time: {t_skew:.2f}s")
-
-    r_ids = patches[0].root_ids[0]
-    valid_r = r_ids[r_ids > 0]
-    root_weights = patches[0].arena.weight[valid_r].tolist()
-    print(f"Final Skew-Binary Root Weights in Layer {patches[0].layer_idx}: {root_weights} "
-          f"(+ {args.sink_window} sink + {args.local_window} local window)")
-
-    if device == "mps":
-        torch.mps.empty_cache()
-
-    # 2. Needle-in-a-Haystack (NIAH) Passkey Retrieval Benchmark
     passkey = "9481-7723"
+    niah_ids = build_niah_ids(tokenizer, args.haystack_repeats, passkey, use_chat_template=not args.no_chat_template)
     print(f"\n--- Benchmark 2: Needle-in-a-Haystack Passkey Retrieval (Target: '{passkey}') ---")
-    out_base, niah_slots_base, total_toks = run_niah_benchmark(
-        model, tokenizer, patches, mode="baseline", device_str=device,
-        haystack_repeats=args.haystack_repeats, passkey=passkey
-    )
-    if device == "mps":
-        torch.mps.empty_cache()
-
-    out_skew, niah_slots_skew, _ = run_niah_benchmark(
-        model, tokenizer, patches, mode="skew", device_str=device,
-        haystack_repeats=args.haystack_repeats, passkey=passkey
-    )
-
-    print(f"Context Length: {total_toks} tokens")
-    print(f"Baseline Flat KV  [Attended {niah_slots_base:4d} slots] -> Output: {out_base!r}")
-    print(f"Okasaki Skew-KV   [Attended {niah_slots_skew:4d} slots] -> Output: {out_skew!r}")
+    print(f"Context Length: {niah_ids.shape[1]} tokens")
+    for mode in args.modes:
+        text, slots = run_niah_benchmark(model, tokenizer, patches, niah_ids, mode=mode, device_str=device)
+        hit = "PASS" if passkey in text else "FAIL"
+        print(f"{MODE_LABELS[mode]:<30} [Attended {slots:6.1f} slots] {hit} -> Output: {text!r}")
+        if device == "mps":
+            torch.mps.empty_cache()
 
 
 if __name__ == "__main__":

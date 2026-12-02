@@ -93,6 +93,7 @@ dependencies = [
     "peft",
     "tabicl>=2.2.0",
     "marimo>=0.25.1",
+    "ultralytics>=8.4.216",
 ]
 
 [tool.uv]
